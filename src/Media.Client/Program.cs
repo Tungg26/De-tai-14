@@ -1,39 +1,57 @@
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.SignalR.Client;
 
-var apiBaseUrl = args.Length > 0 && !string.IsNullOrWhiteSpace(args[0])
+var apiBaseUrl = (args.Length > 0 && !string.IsNullOrWhiteSpace(args[0])
     ? args[0]
-    : "http://localhost:5000";
+    : "http://localhost:5000").TrimEnd('/');
 
 using var httpClient = new HttpClient
 {
-    BaseAddress = new Uri(apiBaseUrl.TrimEnd('/') + "/")
+    BaseAddress = new Uri($"{apiBaseUrl}/")
 };
 
-Console.WriteLine($"=== Media.Client - Kich ban kiem thu RESTful API (Tuan 2) ===");
-Console.WriteLine($"Target API: {httpClient.BaseAddress}");
+var hubUrl = $"{apiBaseUrl}/hubs/jobs";
+await using var connection = new HubConnectionBuilder()
+    .WithUrl(hubUrl)
+    .WithAutomaticReconnect()
+    .Build();
+
+var jobCompletedTcs = new TaskCompletionSource<JobStatusMessage>(
+    TaskCreationOptions.RunContinuationsAsynchronously);
+
+connection.On<JobStatusMessage>("JobStatusChanged", message =>
+{
+    Console.WriteLine(
+        $"[SignalR] JobId={message.JobId} | VideoId={message.VideoId} | TaskType={message.TaskType} | " +
+        $"Status={message.Status} | Progress={message.Progress}% | " +
+        $"OutputResult={message.OutputResult ?? "<null>"} | UpdatedAt={message.UpdatedAt:O}");
+
+    if (message.Status.Equals("completed", StringComparison.OrdinalIgnoreCase) ||
+        message.Status.Equals("failed", StringComparison.OrdinalIgnoreCase))
+    {
+        jobCompletedTcs.TrySetResult(message);
+    }
+});
+
+Console.WriteLine("=== Media.Client - Kiem thu giao tiep thoi gian thuc SignalR (Tuan 3) ===");
+Console.WriteLine($"API Base URL: {apiBaseUrl}");
+Console.WriteLine($"SignalR Hub : {hubUrl}");
 Console.WriteLine();
 
 try
 {
-    // Buoc 1: GET /videos
-    Console.WriteLine("[Buoc 1] GET /videos");
-    using var listResponse = await httpClient.GetAsync("videos");
-    listResponse.EnsureSuccessStatusCode();
-
-    var videos = await listResponse.Content.ReadFromJsonAsync<List<VideoDto>>() ?? [];
-    Console.WriteLine($"Status: {(int)listResponse.StatusCode} {listResponse.StatusCode} | Total videos: {videos.Count}");
-    foreach (var v in videos)
-    {
-        Console.WriteLine($"  - [{v.Id}] {v.Title} ({v.FileName}) | Status: {v.Status} | UploadedAt: {v.UploadedAt:O}");
-    }
+    // Buoc 1: Mo ket noi SignalR
+    Console.WriteLine("[Buoc 1] Mo ket noi SignalR...");
+    await connection.StartAsync();
+    Console.WriteLine($"SignalR connected! ConnectionId: {connection.ConnectionId}");
     Console.WriteLine();
 
-    // Buoc 2: POST /videos
-    Console.WriteLine("[Buoc 2] POST /videos");
+    // Buoc 2: Goi REST API POST /videos va POST /videos/{id}/jobs (TaskType = "thumbnail")
+    Console.WriteLine("[Buoc 2] Goi POST /videos va POST /videos/{id}/jobs (TaskType = \"thumbnail\")");
     var createVideoRequest = new CreateVideoRequest(
-        Title: "Bai giang RESTful API",
-        FileName: "chapter2-restful.mp4");
+        Title: "Bai giang SignalR Realtime",
+        FileName: "chapter3-signalr.mp4");
 
     using var createVideoResponse = await httpClient.PostAsJsonAsync("videos", createVideoRequest);
     if (createVideoResponse.StatusCode != HttpStatusCode.Created)
@@ -45,16 +63,12 @@ try
     var createdVideo = await createVideoResponse.Content.ReadFromJsonAsync<VideoDto>()
         ?? throw new InvalidOperationException("Failed to deserialize created VideoDto.");
 
-    Console.WriteLine($"Status: {(int)createVideoResponse.StatusCode} {createVideoResponse.StatusCode}");
-    Console.WriteLine($"Location: {createVideoResponse.Headers.Location}");
-    Console.WriteLine($"Created Video -> Id: {createdVideo.Id} | Status: {createdVideo.Status} | UploadedAt: {createdVideo.UploadedAt:O}");
-    Console.WriteLine();
+    Console.WriteLine($"Created Video -> Id: {createdVideo.Id} | Status: {createdVideo.Status}");
 
-    // Buoc 3: POST /videos/{id}/jobs (TaskType = "thumbnail")
-    Console.WriteLine($"[Buoc 3] POST /videos/{createdVideo.Id}/jobs (TaskType = \"thumbnail\")");
-    var createJobRequest = new CreateJobRequest(TaskType: "thumbnail");
+    using var createJobResponse = await httpClient.PostAsJsonAsync(
+        $"videos/{createdVideo.Id}/jobs",
+        new CreateJobRequest(TaskType: "thumbnail"));
 
-    using var createJobResponse = await httpClient.PostAsJsonAsync($"videos/{createdVideo.Id}/jobs", createJobRequest);
     if (createJobResponse.StatusCode != HttpStatusCode.Created)
     {
         throw new InvalidOperationException(
@@ -64,59 +78,55 @@ try
     var createdJob = await createJobResponse.Content.ReadFromJsonAsync<VideoJobDto>()
         ?? throw new InvalidOperationException("Failed to deserialize created VideoJobDto.");
 
-    Console.WriteLine($"Status: {(int)createJobResponse.StatusCode} {createJobResponse.StatusCode}");
-    Console.WriteLine($"Location: {createJobResponse.Headers.Location}");
-    Console.WriteLine($"Created Job -> Id: {createdJob.Id} | VideoId: {createdJob.VideoId} | TaskType: {createdJob.TaskType} | Status: {createdJob.Status}");
+    Console.WriteLine($"Created Job   -> Id: {createdJob.Id} | TaskType: {createdJob.TaskType} | Status: {createdJob.Status}");
     Console.WriteLine();
 
-    // Buoc 4: GET /jobs/{jobId} va GET /videos/{id}
-    Console.WriteLine($"[Buoc 4] GET /jobs/{createdJob.Id} & GET /videos/{createdVideo.Id}");
+    // Buoc 3: Dang ky nhan thong bao cho job vua tao
+    Console.WriteLine($"[Buoc 3] Dang ky theo doi job qua SignalR: WatchJob(\"{createdJob.Id}\")");
+    await connection.InvokeAsync("WatchJob", createdJob.Id.ToString());
+    Console.WriteLine($"Joined group job:{createdJob.Id}");
+    Console.WriteLine();
 
+    // Buoc 4: Cho nhan thong bao SignalR (processing 50% -> completed 100%) voi timeout 10 giay
+    Console.WriteLine("[Buoc 4] Cho thong bao tien trinh SignalR (timeout 10s)...");
+    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(10));
+    var finishedTask = await Task.WhenAny(jobCompletedTcs.Task, timeoutTask);
+
+    if (finishedTask != jobCompletedTcs.Task)
+    {
+        throw new TimeoutException("Timeout (10s) waiting for final SignalR JobStatusChanged notification.");
+    }
+
+    var finalSignalRMessage = await jobCompletedTcs.Task;
+    Console.WriteLine($"Da nhan trang thai cuoi tu SignalR: Status={finalSignalRMessage.Status}, Progress={finalSignalRMessage.Progress}%, OutputResult={finalSignalRMessage.OutputResult}");
+    Console.WriteLine();
+
+    // Buoc 5: Goi lai REST API GET /jobs/{jobId} de xac nhan trang thai cuoi cung va OutputResult
+    Console.WriteLine($"[Buoc 5] Goi GET /jobs/{createdJob.Id} de doi chieu trang thai cuoi cung");
     using var getJobResponse = await httpClient.GetAsync($"jobs/{createdJob.Id}");
     getJobResponse.EnsureSuccessStatusCode();
-    var fetchedJob = await getJobResponse.Content.ReadFromJsonAsync<VideoJobDto>();
-    Console.WriteLine($"GET /jobs/{createdJob.Id} -> {(int)getJobResponse.StatusCode} {getJobResponse.StatusCode}");
-    if (fetchedJob is not null)
+
+    var fetchedJob = await getJobResponse.Content.ReadFromJsonAsync<VideoJobDto>()
+        ?? throw new InvalidOperationException("Failed to deserialize VideoJobDto from GET /jobs/{id}.");
+
+    Console.WriteLine($"REST GET /jobs/{createdJob.Id} -> Status={fetchedJob.Status}, OutputResult={fetchedJob.OutputResult ?? "<null>"}");
+
+    var statusMatched = string.Equals(fetchedJob.Status, finalSignalRMessage.Status, StringComparison.OrdinalIgnoreCase);
+    var outputMatched = string.Equals(fetchedJob.OutputResult, finalSignalRMessage.OutputResult, StringComparison.Ordinal);
+
+    if (!statusMatched || !outputMatched)
     {
-        Console.WriteLine($"  Job: Id={fetchedJob.Id}, VideoId={fetchedJob.VideoId}, TaskType={fetchedJob.TaskType}, Status={fetchedJob.Status}, OutputResult={fetchedJob.OutputResult ?? "<null>"}, CreatedAt={fetchedJob.CreatedAt:O}");
+        throw new InvalidOperationException(
+            $"Mismatch between SignalR and REST! SignalR=({finalSignalRMessage.Status}, {finalSignalRMessage.OutputResult}), REST=({fetchedJob.Status}, {fetchedJob.OutputResult})");
     }
 
-    using var getVideoResponse = await httpClient.GetAsync($"videos/{createdVideo.Id}");
-    getVideoResponse.EnsureSuccessStatusCode();
-    var fetchedVideo = await getVideoResponse.Content.ReadFromJsonAsync<VideoDto>();
-    Console.WriteLine($"GET /videos/{createdVideo.Id} -> {(int)getVideoResponse.StatusCode} {getVideoResponse.StatusCode}");
-    if (fetchedVideo is not null)
-    {
-        Console.WriteLine($"  Video: Id={fetchedVideo.Id}, Title={fetchedVideo.Title}, FileName={fetchedVideo.FileName}, Status={fetchedVideo.Status}, UploadedAt={fetchedVideo.UploadedAt:O}");
-    }
+    Console.WriteLine("Xac nhan thanh cong: Trang thai va OutputResult tu REST API khop hoan toan voi SignalR!");
     Console.WriteLine();
-
-    // Buoc 5: Kiem thu xu ly loi 400 BadRequest va 404 NotFound
-    Console.WriteLine("[Buoc 5] Kiem thu loi 400 BadRequest va 404 NotFound");
-
-    // 5a. Gui TaskType sai -> 400 BadRequest
-    using var invalidTaskResponse = await httpClient.PostAsJsonAsync(
-        $"videos/{createdVideo.Id}/jobs",
-        new CreateJobRequest(TaskType: "invalid_task"));
-
-    var badRequestError = await invalidTaskResponse.Content.ReadFromJsonAsync<ApiError>();
-    Console.WriteLine($"POST /videos/{createdVideo.Id}/jobs (invalid_task) -> {(int)invalidTaskResponse.StatusCode} {invalidTaskResponse.StatusCode}");
-    Console.WriteLine($"  ApiError -> Code: {badRequestError?.Code} | Message: {badRequestError?.Message}");
-
-    // 5b. Gui GET /videos/{Guid.NewGuid()} -> 404 NotFound
-    var missingVideoId = Guid.NewGuid();
-    using var notFoundResponse = await httpClient.GetAsync($"videos/{missingVideoId}");
-
-    var notFoundError = await notFoundResponse.Content.ReadFromJsonAsync<ApiError>();
-    Console.WriteLine($"GET /videos/{missingVideoId} -> {(int)notFoundResponse.StatusCode} {notFoundResponse.StatusCode}");
-    Console.WriteLine($"  ApiError -> Code: {notFoundError?.Code} | Message: {notFoundError?.Message}");
-    Console.WriteLine();
-
-    Console.WriteLine("=== Hoan tat 5 buoc kiem thu RESTful API! ===");
+    Console.WriteLine("=== Hoan tat 5 buoc kiem thu Tuan 3 (SignalR)! ===");
 }
 catch (HttpRequestException ex)
 {
-    Console.Error.WriteLine($"HTTP error while calling Media.Api: {ex.Message}");
+    Console.Error.WriteLine($"HTTP/SignalR connection error: {ex.Message}");
     Console.Error.WriteLine("Make sure Media.Api is running before executing Media.Client.");
     Environment.ExitCode = 1;
 }
@@ -148,6 +158,11 @@ public sealed record VideoJobDto(
 public sealed record CreateJobRequest(
     string TaskType);
 
-public sealed record ApiError(
-    string Code,
-    string Message);
+public sealed record JobStatusMessage(
+    Guid JobId,
+    Guid VideoId,
+    string TaskType,
+    string Status,
+    int Progress,
+    string? OutputResult,
+    DateTimeOffset UpdatedAt);

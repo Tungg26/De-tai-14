@@ -1,13 +1,13 @@
-# AsyncVideoProcessing — Tuần 2 (Chương 2: Xây dựng RESTful API)
+# AsyncVideoProcessing — Tuần 3 (Chương 3: Giao tiếp thời gian thực với SignalR)
 
-Dự án **.NET 10** sử dụng **ASP.NET Core Minimal API** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
+Dự án **.NET 10** sử dụng **ASP.NET Core Minimal API** và **SignalR** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
 
-> **Phạm vi Tuần 2:** Chuẩn hóa thiết kế RESTful API (Contracts DTO, status code chuẩn, header `Location`, chuẩn hóa lỗi `ApiError`), vẫn lưu trữ dữ liệu trong bộ nhớ (`in-memory`). Chưa tích hợp Database, RabbitMQ hay SignalR.
+> **Phạm vi Tuần 3:** Giữ nguyên toàn bộ 5 RESTful API và DTO của Tuần 2, bổ sung giao tiếp thời gian thực bằng **SignalR** (`/hubs/jobs`) và mô phỏng tác vụ xử lý nền thread-safe (`in-memory` + `lock`). Chưa tích hợp RabbitMQ, Database, gRPC hay GraphQL.
 
 ## Cấu trúc thư mục
 
 ```text
-AsyncVideoProcessing/
+De-tai-14/
 ├── AsyncVideoProcessing.slnx
 ├── README.md
 └── src/
@@ -16,8 +16,12 @@ AsyncVideoProcessing/
     │   │   ├── ApiError.cs
     │   │   ├── CreateJobRequest.cs
     │   │   ├── CreateVideoRequest.cs
+    │   │   ├── JobStatusMessage.cs
     │   │   ├── VideoDto.cs
     │   │   └── VideoJobDto.cs
+    │   ├── Hubs/
+    │   │   ├── JobGroups.cs
+    │   │   └── VideoJobHub.cs
     │   ├── Media.Api.csproj
     │   └── Program.cs
     └── Media.Client/
@@ -25,16 +29,17 @@ AsyncVideoProcessing/
         └── Program.cs
 ```
 
-## Endpoints của `Media.Api`
+## RESTful Endpoints & SignalR Hub của `Media.Api`
 
-| Method | Route | Mô tả | Mã phản hồi |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/` | Kiểm tra trạng thái dịch vụ | `200 OK` |
-| `GET` | `/videos` | Lấy danh sách video (hỗ trợ lọc tùy chọn `?status=...`) | `200 OK` |
-| `GET` | `/videos/{id:guid}` | Lấy chi tiết video theo `id` | `200 OK` / `404 NotFound` (`VIDEO_NOT_FOUND`) |
-| `POST` | `/videos` | Tạo mới video (`Title`, `FileName` không rỗng), kèm header `Location: /videos/{id}` | `201 Created` / `400 BadRequest` |
-| `POST` | `/videos/{id:guid}/jobs` | Tạo job xử lý video (`TaskType`: `thumbnail`, `metadata`, `transcode`), `Status = "queued"`, kèm header `Location: /jobs/{jobId}` | `201 Created` / `400 BadRequest` (`INVALID_TASK_TYPE`) / `404 NotFound` (`VIDEO_NOT_FOUND`) |
-| `GET` | `/jobs/{id:guid}` | Lấy chi tiết job theo `id` | `200 OK` / `404 NotFound` (`JOB_NOT_FOUND`) |
+| Giao thức | Route / Method | Mô tả |
+| :--- | :--- | :--- |
+| HTTP | `GET /` | Kiểm tra trạng thái dịch vụ (`200 OK`) |
+| HTTP | `GET /videos?status=...` | Lấy danh sách video, hỗ trợ lọc theo trạng thái (`200 OK`) |
+| HTTP | `GET /videos/{id:guid}` | Lấy chi tiết video (`200 OK` / `404 VIDEO_NOT_FOUND`) |
+| HTTP | `POST /videos` | Tạo mới video (`201 Created` / `400 INVALID_VIDEO_REQUEST`) |
+| HTTP | `POST /videos/{id:guid}/jobs` | Tạo job (`queued`), trả ngay `201 Created` và chạy mô phỏng nền (`processing` 50% sau 1s → `completed` 100% sau 2s) |
+| HTTP | `GET /jobs/{id:guid}` | Lấy chi tiết job (`200 OK` / `404 JOB_NOT_FOUND`) |
+| SignalR | `/hubs/jobs` (`WatchJob(jobId)`) | Đăng ký vào nhóm `job:{jobId}` để nhận sự kiện thời gian thực `JobStatusChanged` (`JobStatusMessage`) |
 
 ## Hướng dẫn build và chạy kiểm thử
 
@@ -50,7 +55,7 @@ dotnet build AsyncVideoProcessing.slnx
 dotnet run --project src/Media.Api
 ```
 
-### 3. Chạy kịch bản kiểm thử 5 bước bằng `Media.Client` (ở terminal khác)
+### 3. Chạy kịch bản kiểm thử 5 bước SignalR bằng `Media.Client` (ở terminal khác)
 
 ```bash
 dotnet run --project src/Media.Client

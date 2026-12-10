@@ -1,6 +1,10 @@
 using Media.Api.Contracts;
+using Media.Api.Hubs;
+using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddSignalR();
 
 var app = builder.Build();
 
@@ -97,8 +101,14 @@ app.MapPost("/videos", (CreateVideoRequest? request) =>
 });
 
 // 4. POST /videos/{id:guid}/jobs
-app.MapPost("/videos/{id:guid}/jobs", (Guid id, CreateJobRequest? request) =>
+app.MapPost("/videos/{id:guid}/jobs", (
+    Guid id,
+    CreateJobRequest? request,
+    IHubContext<VideoJobHub> hubContext,
+    ILogger<Program> logger) =>
 {
+    VideoJobDto newJob;
+
     lock (syncLock)
     {
         var videoExists = videos.Any(v => v.Id == id);
@@ -119,7 +129,7 @@ app.MapPost("/videos/{id:guid}/jobs", (Guid id, CreateJobRequest? request) =>
         }
 
         var normalizedTaskType = request.TaskType.Trim().ToLowerInvariant();
-        var newJob = new VideoJobDto(
+        newJob = new VideoJobDto(
             Id: Guid.NewGuid(),
             VideoId: id,
             TaskType: normalizedTaskType,
@@ -128,9 +138,12 @@ app.MapPost("/videos/{id:guid}/jobs", (Guid id, CreateJobRequest? request) =>
             CreatedAt: DateTimeOffset.UtcNow);
 
         jobs.Add(newJob);
-
-        return Results.Created($"/jobs/{newJob.Id}", newJob);
     }
+
+    // Chay tac vu mo phong nen khong chan response 201 Created
+    _ = SimulateProcessingAsync(newJob, jobs, syncLock, hubContext, logger);
+
+    return Results.Created($"/jobs/{newJob.Id}", newJob);
 });
 
 // 5. GET /jobs/{id:guid}
@@ -150,4 +163,111 @@ app.MapGet("/jobs/{id:guid}", (Guid id) =>
     }
 });
 
+app.MapHub<VideoJobHub>("/hubs/jobs");
+
 app.Run();
+
+static async Task SimulateProcessingAsync(
+    VideoJobDto initialJob,
+    List<VideoJobDto> jobs,
+    Lock syncLock,
+    IHubContext<VideoJobHub> hubContext,
+    ILogger logger)
+{
+    var groupName = JobGroups.ForJob(initialJob.Id);
+
+    try
+    {
+        // Buoc 1: Cho 1 giay -> chuyen trang thai "processing" (Progress = 50)
+        await Task.Delay(TimeSpan.FromSeconds(1));
+
+        UpdateJobState(jobs, syncLock, initialJob.Id, status: "processing", outputResult: null);
+
+        var processingMessage = new JobStatusMessage(
+            JobId: initialJob.Id,
+            VideoId: initialJob.VideoId,
+            TaskType: initialJob.TaskType,
+            Status: "processing",
+            Progress: 50,
+            OutputResult: null,
+            UpdatedAt: DateTimeOffset.UtcNow);
+
+        await hubContext.Clients
+            .Group(groupName)
+            .SendAsync("JobStatusChanged", processingMessage);
+
+        // Buoc 2: Cho 2 giay -> chuyen trang thai "completed" (Progress = 100)
+        await Task.Delay(TimeSpan.FromSeconds(2));
+
+        var outputResult = BuildOutputResult(initialJob.VideoId, initialJob.TaskType);
+        UpdateJobState(jobs, syncLock, initialJob.Id, status: "completed", outputResult: outputResult);
+
+        var completedMessage = new JobStatusMessage(
+            JobId: initialJob.Id,
+            VideoId: initialJob.VideoId,
+            TaskType: initialJob.TaskType,
+            Status: "completed",
+            Progress: 100,
+            OutputResult: outputResult,
+            UpdatedAt: DateTimeOffset.UtcNow);
+
+        await hubContext.Clients
+            .Group(groupName)
+            .SendAsync("JobStatusChanged", completedMessage);
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Error while simulating processing for job {JobId}", initialJob.Id);
+
+        UpdateJobState(jobs, syncLock, initialJob.Id, status: "failed", outputResult: null);
+
+        var failedMessage = new JobStatusMessage(
+            JobId: initialJob.Id,
+            VideoId: initialJob.VideoId,
+            TaskType: initialJob.TaskType,
+            Status: "failed",
+            Progress: 0,
+            OutputResult: null,
+            UpdatedAt: DateTimeOffset.UtcNow);
+
+        try
+        {
+            await hubContext.Clients
+                .Group(groupName)
+                .SendAsync("JobStatusChanged", failedMessage);
+        }
+        catch (Exception notifyEx)
+        {
+            logger.LogError(notifyEx, "Failed to push SignalR failure notification for job {JobId}", initialJob.Id);
+        }
+    }
+}
+
+static void UpdateJobState(
+    List<VideoJobDto> jobs,
+    Lock syncLock,
+    Guid jobId,
+    string status,
+    string? outputResult)
+{
+    lock (syncLock)
+    {
+        var index = jobs.FindIndex(j => j.Id == jobId);
+        if (index >= 0)
+        {
+            jobs[index] = jobs[index] with
+            {
+                Status = status,
+                OutputResult = outputResult
+            };
+        }
+    }
+}
+
+static string BuildOutputResult(Guid videoId, string taskType) => taskType switch
+{
+    "thumbnail" => $"/storage/{videoId}/thumbnail_output.jpg",
+    "metadata" => $"/storage/{videoId}/metadata_output.json",
+    "transcode" => $"/storage/{videoId}/transcode_output.mp4",
+    _ => $"/storage/{videoId}/{taskType}_output.bin"
+};
