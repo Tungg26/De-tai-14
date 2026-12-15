@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
 var apiBaseUrl = (args.Length > 0 && !string.IsNullOrWhiteSpace(args[0])
@@ -123,6 +124,65 @@ try
     Console.WriteLine("Xac nhan thanh cong: Trang thai va OutputResult tu REST API khop hoan toan voi SignalR!");
     Console.WriteLine();
     Console.WriteLine("=== Hoan tat 5 buoc kiem thu Tuan 3 (SignalR)! ===");
+    Console.WriteLine();
+
+    // =========================================================================
+    // Phan kiem thu GraphQL (Tuan 4)
+    // =========================================================================
+    Console.WriteLine("=== Kiem thu GraphQL API (Tuan 4: POST /graphql) ===");
+    var prettyJsonOptions = new JsonSerializerOptions
+    {
+        WriteIndented = true
+    };
+
+    // Truy van 1 (Rut gon cho danh sach)
+    const string query1 = "query { videos { id title status } }";
+    Console.WriteLine();
+    Console.WriteLine($"[GraphQL 1 - Rut gon cho danh sach] {query1}");
+    using (var gqlResp1 = await httpClient.PostAsJsonAsync("graphql", new GraphqlRequest(query1)))
+    {
+        gqlResp1.EnsureSuccessStatusCode();
+        var payload1 = await gqlResp1.Content.ReadFromJsonAsync<JsonElement>();
+        Console.WriteLine($"Status: {(int)gqlResp1.StatusCode} {gqlResp1.StatusCode}");
+        Console.WriteLine(JsonSerializer.Serialize(payload1, prettyJsonOptions));
+    }
+
+    // Truy van 2 (Cho Dashboard quan tri)
+    const string query2 = "query { videos { id title fileName status jobCount uploadedAt } }";
+    Console.WriteLine();
+    Console.WriteLine($"[GraphQL 2 - Dashboard quan tri] {query2}");
+    using (var gqlResp2 = await httpClient.PostAsJsonAsync("graphql", new GraphqlRequest(query2)))
+    {
+        gqlResp2.EnsureSuccessStatusCode();
+        var payload2 = await gqlResp2.Content.ReadFromJsonAsync<JsonElement>();
+        Console.WriteLine($"Status: {(int)gqlResp2.StatusCode} {gqlResp2.StatusCode}");
+        Console.WriteLine(JsonSerializer.Serialize(payload2, prettyJsonOptions));
+    }
+
+    // Truy van 3 (Kiem tra xu ly loi)
+    const string query3 = "query { videos { id invalidField } }";
+    Console.WriteLine();
+    Console.WriteLine($"[GraphQL 3 - Kiem tra xu ly loi] {query3}");
+    using (var gqlResp3 = await httpClient.PostAsJsonAsync("graphql", new GraphqlRequest(query3)))
+    {
+        Console.WriteLine($"Status: {(int)gqlResp3.StatusCode} {gqlResp3.StatusCode}");
+        if (gqlResp3.StatusCode != HttpStatusCode.BadRequest)
+        {
+            throw new InvalidOperationException(
+                $"Expected 400 BadRequest for invalid GraphQL query, but received {(int)gqlResp3.StatusCode} {gqlResp3.StatusCode}.");
+        }
+
+        var errorResponse = await gqlResp3.Content.ReadFromJsonAsync<GraphqlResponse>();
+        Console.WriteLine(JsonSerializer.Serialize(errorResponse, prettyJsonOptions));
+        Console.WriteLine("Danh sach loi tu Errors:");
+        foreach (var err in errorResponse?.Errors ?? [])
+        {
+            Console.WriteLine($"  - {err}");
+        }
+    }
+
+    Console.WriteLine();
+    Console.WriteLine("=== Hoan tat kiem thu GraphQL (Tuan 4)! ===");
 }
 catch (HttpRequestException ex)
 {
@@ -166,3 +226,9 @@ public sealed record JobStatusMessage(
     int Progress,
     string? OutputResult,
     DateTimeOffset UpdatedAt);
+
+public sealed record GraphqlRequest(string Query);
+
+public sealed record GraphqlResponse(
+    JsonElement? Data,
+    string[]? Errors);

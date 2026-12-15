@@ -1,4 +1,5 @@
 using Media.Api.Contracts;
+using Media.Api.Graphql;
 using Media.Api.Hubs;
 using Microsoft.AspNetCore.SignalR;
 
@@ -32,6 +33,7 @@ var videos = new List<VideoDto>
         UploadedAt: DateTimeOffset.UtcNow.AddMinutes(-5))
 };
 var jobs = new List<VideoJobDto>();
+var graphqlExecutor = new SimpleGraphqlExecutor(videos, jobs, syncLock);
 
 app.MapGet("/", () => Results.Ok(new
 {
@@ -161,6 +163,15 @@ app.MapGet("/jobs/{id:guid}", (Guid id) =>
 
         return Results.Ok(job);
     }
+});
+
+// 6. POST /graphql
+app.MapPost("/graphql", (GraphqlRequest? request) =>
+{
+    var response = graphqlExecutor.Execute(request?.Query);
+    return response.HasErrors
+        ? Results.BadRequest(response)
+        : Results.Ok(response);
 });
 
 app.MapHub<VideoJobHub>("/hubs/jobs");
