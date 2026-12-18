@@ -2,5 +2,6 @@
   <Folder Name="/src/">
     <Project Path="src/Media.Api/Media.Api.csproj" />
     <Project Path="src/Media.Client/Media.Client.csproj" />
+    <Project Path="src/MediaAnalyzer.GrpcService/MediaAnalyzer.GrpcService.csproj" />
   </Folder>
 </Solution>

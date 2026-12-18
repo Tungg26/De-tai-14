@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+option csharp_namespace = "MediaAnalyzer.Grpc";
+
+package media.analyzer;
+
+service MediaAnalyzerService {
+  rpc AnalyzeVideo (AnalyzeVideoRequest) returns (AnalyzeVideoReply);
+}
+
+message AnalyzeVideoRequest {
+  string title = 1;
+  string file_name = 2;
+}
+
+message AnalyzeVideoReply {
+  int32 duration_seconds = 1;
+  string resolution = 2;
+  string codec = 3;
+  bool is_valid = 4;
+  string analyzer = 5;
+}

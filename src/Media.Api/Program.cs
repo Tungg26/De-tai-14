@@ -1,11 +1,19 @@
+using Grpc.Core;
+using Grpc.Net.Client;
 using Media.Api.Contracts;
 using Media.Api.Graphql;
 using Media.Api.Hubs;
+using MediaAnalyzer.Grpc;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSignalR();
+
+var mediaAnalyzerUrl = builder.Configuration["Services:MediaAnalyzerUrl"] ?? "http://localhost:5001";
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(mediaAnalyzerUrl));
+builder.Services.AddSingleton(sp =>
+    new MediaAnalyzerService.MediaAnalyzerServiceClient(sp.GetRequiredService<GrpcChannel>()));
 
 var app = builder.Build();
 
@@ -24,13 +32,19 @@ var videos = new List<VideoDto>
         Title: "Gioi thieu he thong xu ly video",
         FileName: "intro.mp4",
         Status: "uploaded",
-        UploadedAt: DateTimeOffset.UtcNow.AddMinutes(-15)),
+        UploadedAt: DateTimeOffset.UtcNow.AddMinutes(-15),
+        DurationSeconds: 95,
+        Resolution: "1920x1080",
+        Codec: "H.264"),
     new(
         Id: Guid.NewGuid(),
         Title: "Demo RESTful API Tuan 2",
         FileName: "restful-demo.mp4",
         Status: "uploaded",
-        UploadedAt: DateTimeOffset.UtcNow.AddMinutes(-5))
+        UploadedAt: DateTimeOffset.UtcNow.AddMinutes(-5),
+        DurationSeconds: 180,
+        Resolution: "1280x720",
+        Codec: "H.264")
 };
 var jobs = new List<VideoJobDto>();
 var graphqlExecutor = new SimpleGraphqlExecutor(videos, jobs, syncLock);
@@ -75,8 +89,11 @@ app.MapGet("/videos/{id:guid}", (Guid id) =>
     }
 });
 
-// 3. POST /videos
-app.MapPost("/videos", (CreateVideoRequest? request) =>
+// 3. POST /videos (goi MediaAnalyzer.GrpcService de phan tich va xac thuc file video)
+app.MapPost("/videos", async (
+    CreateVideoRequest? request,
+    MediaAnalyzerService.MediaAnalyzerServiceClient analyzerClient,
+    CancellationToken ct) =>
 {
     if (request is null ||
         string.IsNullOrWhiteSpace(request.Title) ||
@@ -87,12 +104,52 @@ app.MapPost("/videos", (CreateVideoRequest? request) =>
             Message: "Title and FileName must not be empty."));
     }
 
+    var title = request.Title.Trim();
+    var fileName = request.FileName.Trim();
+
+    AnalyzeVideoReply analysis;
+    try
+    {
+        analysis = await analyzerClient.AnalyzeVideoAsync(
+            new AnalyzeVideoRequest
+            {
+                Title = title,
+                FileName = fileName
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: ct);
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.InvalidArgument)
+    {
+        return Results.BadRequest(new ApiError(
+            Code: "INVALID_VIDEO_FILE",
+            Message: ex.Status.Detail));
+    }
+    catch (RpcException ex)
+    {
+        return Results.Json(
+            new ApiError(
+                Code: "ANALYZER_UNAVAILABLE",
+                Message: $"MediaAnalyzer gRPC service error ({ex.StatusCode}): {ex.Status.Detail}"),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    if (!analysis.IsValid)
+    {
+        return Results.BadRequest(new ApiError(
+            Code: "INVALID_VIDEO_FILE",
+            Message: "Video file did not pass validation."));
+    }
+
     var newVideo = new VideoDto(
         Id: Guid.NewGuid(),
-        Title: request.Title.Trim(),
-        FileName: request.FileName.Trim(),
+        Title: title,
+        FileName: fileName,
         Status: "uploaded",
-        UploadedAt: DateTimeOffset.UtcNow);
+        UploadedAt: DateTimeOffset.UtcNow,
+        DurationSeconds: analysis.DurationSeconds,
+        Resolution: analysis.Resolution,
+        Codec: analysis.Codec);
 
     lock (syncLock)
     {

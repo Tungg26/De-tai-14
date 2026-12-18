@@ -5,4 +5,7 @@ public sealed record VideoDto(
     string Title,
     string FileName,
     string Status,
-    DateTimeOffset UploadedAt);
+    DateTimeOffset UploadedAt,
+    int DurationSeconds,
+    string Resolution,
+    string Codec);

@@ -12,7 +12,10 @@ public sealed partial class SimpleGraphqlExecutor
         "fileName",
         "status",
         "uploadedAt",
-        "jobCount"
+        "jobCount",
+        "durationSeconds",
+        "resolution",
+        "codec"
     ];
 
     public static readonly IReadOnlySet<string> SupportedVideoFields =
@@ -95,6 +98,9 @@ public sealed partial class SimpleGraphqlExecutor
                         "status" => video.Status,
                         "uploadedAt" => video.UploadedAt,
                         "jobCount" => jobCountsByVideoId.GetValueOrDefault(video.Id, 0),
+                        "durationSeconds" => video.DurationSeconds,
+                        "resolution" => video.Resolution,
+                        "codec" => video.Codec,
                         _ => null
                     };
                 }

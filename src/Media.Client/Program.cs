@@ -35,7 +35,7 @@ connection.On<JobStatusMessage>("JobStatusChanged", message =>
     }
 });
 
-Console.WriteLine("=== Media.Client - Kiem thu giao tiep thoi gian thuc SignalR (Tuan 3) ===");
+Console.WriteLine("=== Media.Client - Kiem thu REST + SignalR + GraphQL + gRPC (Tuan 5) ===");
 Console.WriteLine($"API Base URL: {apiBaseUrl}");
 Console.WriteLine($"SignalR Hub : {hubUrl}");
 Console.WriteLine();
@@ -48,23 +48,27 @@ try
     Console.WriteLine($"SignalR connected! ConnectionId: {connection.ConnectionId}");
     Console.WriteLine();
 
-    // Buoc 2: Goi REST API POST /videos va POST /videos/{id}/jobs (TaskType = "thumbnail")
-    Console.WriteLine("[Buoc 2] Goi POST /videos va POST /videos/{id}/jobs (TaskType = \"thumbnail\")");
+    // Buoc 2: Goi REST API POST /videos (se goi gRPC MediaAnalyzer) va POST /videos/{id}/jobs
+    Console.WriteLine("[Buoc 2] Goi POST /videos (qua gRPC MediaAnalyzer) va POST /videos/{id}/jobs (TaskType = \"thumbnail\")");
     var createVideoRequest = new CreateVideoRequest(
-        Title: "Bai giang SignalR Realtime",
-        FileName: "chapter3-signalr.mp4");
+        Title: "Bai giang gRPC Microservices",
+        FileName: "chapter5-grpc.mp4");
 
     using var createVideoResponse = await httpClient.PostAsJsonAsync("videos", createVideoRequest);
     if (createVideoResponse.StatusCode != HttpStatusCode.Created)
     {
+        var body = await createVideoResponse.Content.ReadAsStringAsync();
         throw new InvalidOperationException(
-            $"Expected 201 Created from POST /videos, but received {(int)createVideoResponse.StatusCode} {createVideoResponse.StatusCode}.");
+            $"Expected 201 Created from POST /videos, but received {(int)createVideoResponse.StatusCode} {createVideoResponse.StatusCode}. Body: {body}");
     }
 
     var createdVideo = await createVideoResponse.Content.ReadFromJsonAsync<VideoDto>()
         ?? throw new InvalidOperationException("Failed to deserialize created VideoDto.");
 
     Console.WriteLine($"Created Video -> Id: {createdVideo.Id} | Status: {createdVideo.Status}");
+    Console.WriteLine(
+        $"Metadata (gRPC) -> DurationSeconds: {createdVideo.DurationSeconds}s | " +
+        $"Resolution: {createdVideo.Resolution} | Codec: {createdVideo.Codec}");
 
     using var createJobResponse = await httpClient.PostAsJsonAsync(
         $"videos/{createdVideo.Id}/jobs",
@@ -123,13 +127,31 @@ try
 
     Console.WriteLine("Xac nhan thanh cong: Trang thai va OutputResult tu REST API khop hoan toan voi SignalR!");
     Console.WriteLine();
-    Console.WriteLine("=== Hoan tat 5 buoc kiem thu Tuan 3 (SignalR)! ===");
+
+    // =========================================================================
+    // Phan kiem thu loi gRPC qua REST API (Tuan 5)
+    // =========================================================================
+    Console.WriteLine("=== Kiem thu gRPC Validation Error (Tuan 5: POST /videos voi file sai dinh dang) ===");
+    using (var invalidFileResponse = await httpClient.PostAsJsonAsync(
+        "videos",
+        new CreateVideoRequest(Title: "Video sai dinh dang", FileName: "demo.txt")))
+    {
+        Console.WriteLine($"POST /videos (demo.txt) -> Status: {(int)invalidFileResponse.StatusCode} {invalidFileResponse.StatusCode}");
+        if (invalidFileResponse.StatusCode != HttpStatusCode.BadRequest)
+        {
+            throw new InvalidOperationException(
+                $"Expected 400 BadRequest for invalid video file, but received {(int)invalidFileResponse.StatusCode} {invalidFileResponse.StatusCode}.");
+        }
+
+        var apiError = await invalidFileResponse.Content.ReadFromJsonAsync<ApiError>();
+        Console.WriteLine($"  ApiError -> Code: {apiError?.Code} | Message: {apiError?.Message}");
+    }
     Console.WriteLine();
 
     // =========================================================================
-    // Phan kiem thu GraphQL (Tuan 4)
+    // Phan kiem thu GraphQL (Tuan 4 + metadata Tuan 5)
     // =========================================================================
-    Console.WriteLine("=== Kiem thu GraphQL API (Tuan 4: POST /graphql) ===");
+    Console.WriteLine("=== Kiem thu GraphQL API (POST /graphql) ===");
     var prettyJsonOptions = new JsonSerializerOptions
     {
         WriteIndented = true
@@ -147,8 +169,8 @@ try
         Console.WriteLine(JsonSerializer.Serialize(payload1, prettyJsonOptions));
     }
 
-    // Truy van 2 (Cho Dashboard quan tri)
-    const string query2 = "query { videos { id title fileName status jobCount uploadedAt } }";
+    // Truy van 2 (Cho Dashboard quan tri - bao gom metadata tu gRPC)
+    const string query2 = "query { videos { id title fileName status jobCount durationSeconds resolution codec uploadedAt } }";
     Console.WriteLine();
     Console.WriteLine($"[GraphQL 2 - Dashboard quan tri] {query2}");
     using (var gqlResp2 = await httpClient.PostAsJsonAsync("graphql", new GraphqlRequest(query2)))
@@ -182,12 +204,12 @@ try
     }
 
     Console.WriteLine();
-    Console.WriteLine("=== Hoan tat kiem thu GraphQL (Tuan 4)! ===");
+    Console.WriteLine("=== Hoan tat toan bo kich ban kiem thu Tuan 5! ===");
 }
 catch (HttpRequestException ex)
 {
     Console.Error.WriteLine($"HTTP/SignalR connection error: {ex.Message}");
-    Console.Error.WriteLine("Make sure Media.Api is running before executing Media.Client.");
+    Console.Error.WriteLine("Make sure MediaAnalyzer.GrpcService and Media.Api are running before executing Media.Client.");
     Environment.ExitCode = 1;
 }
 catch (Exception ex)
@@ -201,7 +223,10 @@ public sealed record VideoDto(
     string Title,
     string FileName,
     string Status,
-    DateTimeOffset UploadedAt);
+    DateTimeOffset UploadedAt,
+    int DurationSeconds,
+    string Resolution,
+    string Codec);
 
 public sealed record CreateVideoRequest(
     string Title,
@@ -217,6 +242,10 @@ public sealed record VideoJobDto(
 
 public sealed record CreateJobRequest(
     string TaskType);
+
+public sealed record ApiError(
+    string Code,
+    string Message);
 
 public sealed record JobStatusMessage(
     Guid JobId,

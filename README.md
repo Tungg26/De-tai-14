@@ -1,8 +1,8 @@
-# AsyncVideoProcessing — Tuần 4 (Chương 4: API phía máy khách với GraphQL)
+# AsyncVideoProcessing — Tuần 5 (Chương 5: Giao tiếp giữa các dịch vụ với gRPC)
 
-Dự án **.NET 10** sử dụng **ASP.NET Core Minimal API**, **SignalR** và **GraphQL tối giản (`SimpleGraphqlExecutor`)** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
+Dự án **.NET 10** kết hợp **RESTful Minimal API**, **SignalR**, **GraphQL (`SimpleGraphqlExecutor`)** và **gRPC nội bộ (`MediaAnalyzer.GrpcService`)** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
 
-> **Phạm vi Tuần 4:** Giữ nguyên toàn bộ 5 RESTful API và SignalR Hub (`/hubs/jobs`) của Tuần 2 & Tuần 3, bổ sung endpoint `POST /graphql` với bộ thực thi tối giản `SimpleGraphqlExecutor` (không dùng package ngoài, không gRPC, không RabbitMQ, không Database).
+> **Phạm vi Tuần 5:** Giữ nguyên toàn bộ 5 RESTful API, SignalR Hub (`/hubs/jobs`) và GraphQL (`/graphql`) của các tuần trước; bổ sung dịch vụ gRPC `MediaAnalyzer.GrpcService` để kiểm tra định dạng và trả metadata video cho `Media.Api` (chưa thêm RabbitMQ hay Database).
 
 ## Cấu trúc thư mục
 
@@ -12,39 +12,34 @@ De-tai-14/
 ├── README.md
 └── src/
     ├── Media.Api/
+    │   ├── appsettings.json
     │   ├── Contracts/
-    │   │   ├── ApiError.cs
-    │   │   ├── CreateJobRequest.cs
-    │   │   ├── CreateVideoRequest.cs
-    │   │   ├── GraphqlRequest.cs
-    │   │   ├── GraphqlResponse.cs
-    │   │   ├── JobStatusMessage.cs
-    │   │   ├── VideoDto.cs
-    │   │   └── VideoJobDto.cs
     │   ├── Graphql/
-    │   │   └── SimpleGraphqlExecutor.cs
     │   ├── Hubs/
-    │   │   ├── JobGroups.cs
-    │   │   └── VideoJobHub.cs
     │   ├── Media.Api.csproj
     │   └── Program.cs
-    └── Media.Client/
-        ├── Media.Client.csproj
+    ├── Media.Client/
+    │   ├── Media.Client.csproj
+    │   └── Program.cs
+    └── MediaAnalyzer.GrpcService/
+        ├── Protos/
+        │   └── media_analyzer.proto
+        ├── Services/
+        │   └── MediaAnalyzerServiceImpl.cs
+        ├── MediaAnalyzer.GrpcService.csproj
         └── Program.cs
 ```
 
-## Endpoints của `Media.Api`
+## Kiến trúc dịch vụ Tuần 5
 
-| Giao thức | Route / Method | Mô tả |
-| :--- | :--- | :--- |
-| HTTP (REST) | `GET /` | Kiểm tra trạng thái dịch vụ (`200 OK`) |
-| HTTP (REST) | `GET /videos?status=...` | Lấy danh sách video, hỗ trợ lọc theo trạng thái (`200 OK`) |
-| HTTP (REST) | `GET /videos/{id:guid}` | Lấy chi tiết video (`200 OK` / `404 VIDEO_NOT_FOUND`) |
-| HTTP (REST) | `POST /videos` | Tạo mới video (`201 Created` / `400 INVALID_VIDEO_REQUEST`) |
-| HTTP (REST) | `POST /videos/{id:guid}/jobs` | Tạo job (`queued`), trả ngay `201 Created` và chạy mô phỏng nền qua SignalR |
-| HTTP (REST) | `GET /jobs/{id:guid}` | Lấy chi tiết job (`200 OK` / `404 JOB_NOT_FOUND`) |
-| SignalR | `/hubs/jobs` (`WatchJob(jobId)`) | Đăng ký vào nhóm `job:{jobId}` để nhận sự kiện `JobStatusChanged` |
-| GraphQL | `POST /graphql` | Thực thi truy vấn `query { videos { ... } }` với các trường: `id`, `title`, `fileName`, `status`, `uploadedAt`, `jobCount` (`200 OK` / `400 BadRequest`) |
+- **`MediaAnalyzer.GrpcService`** (mặc định lắng nghe `http://localhost:5001`, HTTP/2):
+  - Cung cấp RPC `MediaAnalyzerService.AnalyzeVideo(AnalyzeVideoRequest) -> AnalyzeVideoReply`.
+  - Chỉ chấp nhận định dạng `.mp4`, `.mkv`, `.mov`; sai định dạng ném `RpcException(StatusCode.InvalidArgument, ...)`.
+- **`Media.Api`** (mặc định lắng nghe `http://localhost:5000`):
+  - Giữ nguyên 5 RESTful endpoints, SignalR Hub `/hubs/jobs` và `POST /graphql` (bổ sung thêm `durationSeconds`, `resolution`, `codec`).
+  - `POST /videos` gọi gRPC `AnalyzeVideoAsync` (deadline 5 giây) tới `Services:MediaAnalyzerUrl` (mặc định `http://localhost:5001`):
+    - `InvalidArgument` → `400 BadRequest` (`INVALID_VIDEO_FILE`)
+    - Lỗi gRPC khác (`Unavailable`, `DeadlineExceeded`, ...) → `503 ServiceUnavailable` (`ANALYZER_UNAVAILABLE`)
 
 ## Hướng dẫn build và chạy kiểm thử
 
@@ -54,15 +49,19 @@ De-tai-14/
 dotnet build AsyncVideoProcessing.slnx
 ```
 
-### 2. Chạy `Media.Api` (mặc định lắng nghe tại `http://localhost:5000`)
+### 2. Chạy `MediaAnalyzer.GrpcService` (Terminal 1 — cổng `5001`, HTTP/2)
+
+```bash
+dotnet run --project src/MediaAnalyzer.GrpcService
+```
+
+### 3. Chạy `Media.Api` (Terminal 2 — cổng `5000`)
 
 ```bash
 dotnet run --project src/Media.Api
 ```
 
-### 3. Chạy `Media.Client` (ở terminal khác)
-
-Chạy đầy đủ luồng kiểm thử REST + SignalR (Tuần 3) và 3 truy vấn GraphQL (Tuần 4):
+### 4. Chạy `Media.Client` (Terminal 3)
 
 ```bash
 dotnet run --project src/Media.Client
