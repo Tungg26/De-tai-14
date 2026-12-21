@@ -1,8 +1,8 @@
-# AsyncVideoProcessing — Tuần 5 (Chương 5: Giao tiếp giữa các dịch vụ với gRPC)
+# AsyncVideoProcessing — Tuần 6 (Chương 6: Truyền thông bất đồng bộ qua RabbitMQ và Worker)
 
-Dự án **.NET 10** kết hợp **RESTful Minimal API**, **SignalR**, **GraphQL (`SimpleGraphqlExecutor`)** và **gRPC nội bộ (`MediaAnalyzer.GrpcService`)** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
+Dự án **.NET 10** kết hợp **RESTful Minimal API**, **SignalR**, **GraphQL**, **gRPC** và **hàng đợi RabbitMQ + Worker Service độc lập** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
 
-> **Phạm vi Tuần 5:** Giữ nguyên toàn bộ 5 RESTful API, SignalR Hub (`/hubs/jobs`) và GraphQL (`/graphql`) của các tuần trước; bổ sung dịch vụ gRPC `MediaAnalyzer.GrpcService` để kiểm tra định dạng và trả metadata video cho `Media.Api` (chưa thêm RabbitMQ hay Database).
+> **Phạm vi Tuần 6:** Giữ nguyên 5 RESTful API, SignalR Hub (`/hubs/jobs`), GraphQL (`/graphql`) và gRPC (`MediaAnalyzer.GrpcService`); tách xử lý job nền sang `Media.Worker` qua RabbitMQ (`video_jobs_queue`). Chưa cài Pub/Sub bắn ngược từ Worker về API (Tuần 7) và chưa cài Database / File Storage thật (Tuần 8).
 
 ## Cấu trúc thư mục
 
@@ -12,59 +12,54 @@ De-tai-14/
 ├── README.md
 └── src/
     ├── Media.Api/
-    │   ├── appsettings.json
-    │   ├── Contracts/
-    │   ├── Graphql/
-    │   ├── Hubs/
-    │   ├── Media.Api.csproj
-    │   └── Program.cs
+    │   ├── Messaging/
+    │   │   ├── IRabbitMqPublisher.cs
+    │   │   └── RabbitMqPublisher.cs
+    │   └── ...
     ├── Media.Client/
-    │   ├── Media.Client.csproj
-    │   └── Program.cs
+    ├── Media.Messaging/
+    │   ├── Media.Messaging.csproj
+    │   ├── QueueNames.cs
+    │   └── VideoJobQueuedMessage.cs
+    ├── Media.Worker/
+    │   ├── appsettings.json
+    │   ├── Media.Worker.csproj
+    │   ├── Program.cs
+    │   └── VideoProcessingWorker.cs
     └── MediaAnalyzer.GrpcService/
-        ├── Protos/
-        │   └── media_analyzer.proto
-        ├── Services/
-        │   └── MediaAnalyzerServiceImpl.cs
-        ├── MediaAnalyzer.GrpcService.csproj
-        └── Program.cs
 ```
 
-## Kiến trúc dịch vụ Tuần 5
+## Luồng xử lý Tuần 6
 
-- **`MediaAnalyzer.GrpcService`** (mặc định lắng nghe `http://localhost:5001`, HTTP/2):
-  - Cung cấp RPC `MediaAnalyzerService.AnalyzeVideo(AnalyzeVideoRequest) -> AnalyzeVideoReply`.
-  - Chỉ chấp nhận định dạng `.mp4`, `.mkv`, `.mov`; sai định dạng ném `RpcException(StatusCode.InvalidArgument, ...)`.
-- **`Media.Api`** (mặc định lắng nghe `http://localhost:5000`):
-  - Giữ nguyên 5 RESTful endpoints, SignalR Hub `/hubs/jobs` và `POST /graphql` (bổ sung thêm `durationSeconds`, `resolution`, `codec`).
-  - `POST /videos` gọi gRPC `AnalyzeVideoAsync` (deadline 5 giây) tới `Services:MediaAnalyzerUrl` (mặc định `http://localhost:5001`):
-    - `InvalidArgument` → `400 BadRequest` (`INVALID_VIDEO_FILE`)
-    - Lỗi gRPC khác (`Unavailable`, `DeadlineExceeded`, ...) → `503 ServiceUnavailable` (`ANALYZER_UNAVAILABLE`)
+1. `Media.Api` (`POST /videos/{id:guid}/jobs`) tạo job `Status = "queued"`, đẩy `VideoJobQueuedMessage` dạng JSON (`Persistent = true`) vào queue `video_jobs_queue` (`durable: true`) rồi trả ngay `201 Created` (nếu RabbitMQ không khả dụng → `503 ServiceUnavailable` kèm `ApiError("QUEUE_UNAVAILABLE", ...)`).
+2. `Media.Worker` (`VideoProcessingWorker`) kết nối RabbitMQ với `BasicQosAsync(0, 1, false)`, nhận từng job, mô phỏng thời gian xử lý (`thumbnail`: 2s, `metadata`: 1s, `transcode`: 3s), ghi log kết quả và gọi `BasicAckAsync` (hoặc `BasicNackAsync(requeue: false)` khi gặp lỗi).
 
 ## Hướng dẫn build và chạy kiểm thử
 
-### 1. Build toàn bộ solution
+### 1. Khởi chạy RabbitMQ (Docker)
+
+```bash
+docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management
+```
+
+### 2. Build toàn bộ solution
 
 ```bash
 dotnet build AsyncVideoProcessing.slnx
 ```
 
-### 2. Chạy `MediaAnalyzer.GrpcService` (Terminal 1 — cổng `5001`, HTTP/2)
+### 3. Chạy các dịch vụ (4 terminal)
 
-```bash
+```powershell
+# Terminal 1: gRPC Server (http://localhost:5001)
 dotnet run --project src/MediaAnalyzer.GrpcService
-```
 
-### 3. Chạy `Media.Api` (Terminal 2 — cổng `5000`)
+# Terminal 2: Worker tiêu thụ RabbitMQ
+dotnet run --project src/Media.Worker
 
-```bash
+# Terminal 3: Media.Api (http://localhost:5000)
 dotnet run --project src/Media.Api
-```
 
-### 4. Chạy `Media.Client` (Terminal 3)
-
-```bash
+# Terminal 4: Media.Client
 dotnet run --project src/Media.Client
-# Hoặc truyền URL tùy chỉnh qua args[0]:
-dotnet run --project src/Media.Client -- http://localhost:5000
 ```

@@ -3,8 +3,9 @@ using Grpc.Net.Client;
 using Media.Api.Contracts;
 using Media.Api.Graphql;
 using Media.Api.Hubs;
+using Media.Api.Messaging;
+using Media.Messaging;
 using MediaAnalyzer.Grpc;
-using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -14,6 +15,8 @@ var mediaAnalyzerUrl = builder.Configuration["Services:MediaAnalyzerUrl"] ?? "ht
 builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(mediaAnalyzerUrl));
 builder.Services.AddSingleton(sp =>
     new MediaAnalyzerService.MediaAnalyzerServiceClient(sp.GetRequiredService<GrpcChannel>()));
+
+builder.Services.AddSingleton<IRabbitMqPublisher, RabbitMqPublisher>();
 
 var app = builder.Build();
 
@@ -159,48 +162,70 @@ app.MapPost("/videos", async (
     return Results.Created($"/videos/{newVideo.Id}", newVideo);
 });
 
-// 4. POST /videos/{id:guid}/jobs
-app.MapPost("/videos/{id:guid}/jobs", (
+// 4. POST /videos/{id:guid}/jobs (day job vao hang doi RabbitMQ)
+app.MapPost("/videos/{id:guid}/jobs", async (
     Guid id,
     CreateJobRequest? request,
-    IHubContext<VideoJobHub> hubContext,
-    ILogger<Program> logger) =>
+    IRabbitMqPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
 {
-    VideoJobDto newJob;
+    VideoDto? video;
+    lock (syncLock)
+    {
+        video = videos.FirstOrDefault(v => v.Id == id);
+    }
+
+    if (video is null)
+    {
+        return Results.NotFound(new ApiError(
+            Code: "VIDEO_NOT_FOUND",
+            Message: $"Video with id '{id}' was not found."));
+    }
+
+    if (request is null ||
+        string.IsNullOrWhiteSpace(request.TaskType) ||
+        !allowedTaskTypes.Contains(request.TaskType.Trim()))
+    {
+        return Results.BadRequest(new ApiError(
+            Code: "INVALID_TASK_TYPE",
+            Message: "TaskType must be one of: thumbnail, metadata, transcode."));
+    }
+
+    var normalizedTaskType = request.TaskType.Trim().ToLowerInvariant();
+    var newJob = new VideoJobDto(
+        Id: Guid.NewGuid(),
+        VideoId: id,
+        TaskType: normalizedTaskType,
+        Status: "queued",
+        OutputResult: null,
+        CreatedAt: DateTimeOffset.UtcNow);
+
+    var queuedMessage = new VideoJobQueuedMessage(
+        JobId: newJob.Id,
+        VideoId: newJob.VideoId,
+        FileName: video.FileName,
+        TaskType: newJob.TaskType,
+        CreatedAt: newJob.CreatedAt);
+
+    try
+    {
+        await publisher.PublishJobAsync(queuedMessage, ct);
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to publish job {JobId} to RabbitMQ.", newJob.Id);
+        return Results.Json(
+            new ApiError(
+                Code: "QUEUE_UNAVAILABLE",
+                Message: $"Unable to publish job to RabbitMQ: {ex.Message}"),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 
     lock (syncLock)
     {
-        var videoExists = videos.Any(v => v.Id == id);
-        if (!videoExists)
-        {
-            return Results.NotFound(new ApiError(
-                Code: "VIDEO_NOT_FOUND",
-                Message: $"Video with id '{id}' was not found."));
-        }
-
-        if (request is null ||
-            string.IsNullOrWhiteSpace(request.TaskType) ||
-            !allowedTaskTypes.Contains(request.TaskType.Trim()))
-        {
-            return Results.BadRequest(new ApiError(
-                Code: "INVALID_TASK_TYPE",
-                Message: "TaskType must be one of: thumbnail, metadata, transcode."));
-        }
-
-        var normalizedTaskType = request.TaskType.Trim().ToLowerInvariant();
-        newJob = new VideoJobDto(
-            Id: Guid.NewGuid(),
-            VideoId: id,
-            TaskType: normalizedTaskType,
-            Status: "queued",
-            OutputResult: null,
-            CreatedAt: DateTimeOffset.UtcNow);
-
         jobs.Add(newJob);
     }
-
-    // Chay tac vu mo phong nen khong chan response 201 Created
-    _ = SimulateProcessingAsync(newJob, jobs, syncLock, hubContext, logger);
 
     return Results.Created($"/jobs/{newJob.Id}", newJob);
 });
@@ -234,108 +259,3 @@ app.MapPost("/graphql", (GraphqlRequest? request) =>
 app.MapHub<VideoJobHub>("/hubs/jobs");
 
 app.Run();
-
-static async Task SimulateProcessingAsync(
-    VideoJobDto initialJob,
-    List<VideoJobDto> jobs,
-    Lock syncLock,
-    IHubContext<VideoJobHub> hubContext,
-    ILogger logger)
-{
-    var groupName = JobGroups.ForJob(initialJob.Id);
-
-    try
-    {
-        // Buoc 1: Cho 1 giay -> chuyen trang thai "processing" (Progress = 50)
-        await Task.Delay(TimeSpan.FromSeconds(1));
-
-        UpdateJobState(jobs, syncLock, initialJob.Id, status: "processing", outputResult: null);
-
-        var processingMessage = new JobStatusMessage(
-            JobId: initialJob.Id,
-            VideoId: initialJob.VideoId,
-            TaskType: initialJob.TaskType,
-            Status: "processing",
-            Progress: 50,
-            OutputResult: null,
-            UpdatedAt: DateTimeOffset.UtcNow);
-
-        await hubContext.Clients
-            .Group(groupName)
-            .SendAsync("JobStatusChanged", processingMessage);
-
-        // Buoc 2: Cho 2 giay -> chuyen trang thai "completed" (Progress = 100)
-        await Task.Delay(TimeSpan.FromSeconds(2));
-
-        var outputResult = BuildOutputResult(initialJob.VideoId, initialJob.TaskType);
-        UpdateJobState(jobs, syncLock, initialJob.Id, status: "completed", outputResult: outputResult);
-
-        var completedMessage = new JobStatusMessage(
-            JobId: initialJob.Id,
-            VideoId: initialJob.VideoId,
-            TaskType: initialJob.TaskType,
-            Status: "completed",
-            Progress: 100,
-            OutputResult: outputResult,
-            UpdatedAt: DateTimeOffset.UtcNow);
-
-        await hubContext.Clients
-            .Group(groupName)
-            .SendAsync("JobStatusChanged", completedMessage);
-    }
-    catch (Exception ex)
-    {
-        logger.LogError(ex, "Error while simulating processing for job {JobId}", initialJob.Id);
-
-        UpdateJobState(jobs, syncLock, initialJob.Id, status: "failed", outputResult: null);
-
-        var failedMessage = new JobStatusMessage(
-            JobId: initialJob.Id,
-            VideoId: initialJob.VideoId,
-            TaskType: initialJob.TaskType,
-            Status: "failed",
-            Progress: 0,
-            OutputResult: null,
-            UpdatedAt: DateTimeOffset.UtcNow);
-
-        try
-        {
-            await hubContext.Clients
-                .Group(groupName)
-                .SendAsync("JobStatusChanged", failedMessage);
-        }
-        catch (Exception notifyEx)
-        {
-            logger.LogError(notifyEx, "Failed to push SignalR failure notification for job {JobId}", initialJob.Id);
-        }
-    }
-}
-
-static void UpdateJobState(
-    List<VideoJobDto> jobs,
-    Lock syncLock,
-    Guid jobId,
-    string status,
-    string? outputResult)
-{
-    lock (syncLock)
-    {
-        var index = jobs.FindIndex(j => j.Id == jobId);
-        if (index >= 0)
-        {
-            jobs[index] = jobs[index] with
-            {
-                Status = status,
-                OutputResult = outputResult
-            };
-        }
-    }
-}
-
-static string BuildOutputResult(Guid videoId, string taskType) => taskType switch
-{
-    "thumbnail" => $"/storage/{videoId}/thumbnail_output.jpg",
-    "metadata" => $"/storage/{videoId}/metadata_output.json",
-    "transcode" => $"/storage/{videoId}/transcode_output.mp4",
-    _ => $"/storage/{videoId}/{taskType}_output.bin"
-};

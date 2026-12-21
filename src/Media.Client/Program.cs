@@ -35,7 +35,7 @@ connection.On<JobStatusMessage>("JobStatusChanged", message =>
     }
 });
 
-Console.WriteLine("=== Media.Client - Kiem thu REST + SignalR + GraphQL + gRPC (Tuan 5) ===");
+Console.WriteLine("=== Media.Client - Kiem thu REST + SignalR + GraphQL + gRPC + RabbitMQ (Tuan 6) ===");
 Console.WriteLine($"API Base URL: {apiBaseUrl}");
 Console.WriteLine($"SignalR Hub : {hubUrl}");
 Console.WriteLine();
@@ -48,11 +48,11 @@ try
     Console.WriteLine($"SignalR connected! ConnectionId: {connection.ConnectionId}");
     Console.WriteLine();
 
-    // Buoc 2: Goi REST API POST /videos (se goi gRPC MediaAnalyzer) va POST /videos/{id}/jobs
-    Console.WriteLine("[Buoc 2] Goi POST /videos (qua gRPC MediaAnalyzer) va POST /videos/{id}/jobs (TaskType = \"thumbnail\")");
+    // Buoc 2: Goi REST API POST /videos (qua gRPC MediaAnalyzer) va POST /videos/{id}/jobs (day vao RabbitMQ)
+    Console.WriteLine("[Buoc 2] Goi POST /videos (qua gRPC MediaAnalyzer) va POST /videos/{id}/jobs (day vao RabbitMQ)");
     var createVideoRequest = new CreateVideoRequest(
-        Title: "Bai giang gRPC Microservices",
-        FileName: "chapter5-grpc.mp4");
+        Title: "Bai giang RabbitMQ Worker",
+        FileName: "chapter6-rabbitmq.mp4");
 
     using var createVideoResponse = await httpClient.PostAsJsonAsync("videos", createVideoRequest);
     if (createVideoResponse.StatusCode != HttpStatusCode.Created)
@@ -76,8 +76,9 @@ try
 
     if (createJobResponse.StatusCode != HttpStatusCode.Created)
     {
+        var body = await createJobResponse.Content.ReadAsStringAsync();
         throw new InvalidOperationException(
-            $"Expected 201 Created from POST /videos/{{id}}/jobs, but received {(int)createJobResponse.StatusCode} {createJobResponse.StatusCode}.");
+            $"Expected 201 Created from POST /videos/{{id}}/jobs, but received {(int)createJobResponse.StatusCode} {createJobResponse.StatusCode}. Body: {body}");
     }
 
     var createdJob = await createJobResponse.Content.ReadFromJsonAsync<VideoJobDto>()
@@ -92,46 +93,44 @@ try
     Console.WriteLine($"Joined group job:{createdJob.Id}");
     Console.WriteLine();
 
-    // Buoc 4: Cho nhan thong bao SignalR (processing 50% -> completed 100%) voi timeout 10 giay
-    Console.WriteLine("[Buoc 4] Cho thong bao tien trinh SignalR (timeout 10s)...");
-    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(10));
+    // Buoc 4: Cho thong bao SignalR toi da 2 giay (Tuan 6 da tach xu ly sang Media.Worker, chua co Pub/Sub ban nguoc)
+    Console.WriteLine("[Buoc 4] Cho thong bao SignalR (toi da 2 giay)...");
+    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(2));
     var finishedTask = await Task.WhenAny(jobCompletedTcs.Task, timeoutTask);
 
-    if (finishedTask != jobCompletedTcs.Task)
+    if (finishedTask == jobCompletedTcs.Task)
     {
-        throw new TimeoutException("Timeout (10s) waiting for final SignalR JobStatusChanged notification.");
+        var finalSignalRMessage = await jobCompletedTcs.Task;
+        Console.WriteLine(
+            $"Da nhan trang thai cuoi tu SignalR: Status={finalSignalRMessage.Status}, " +
+            $"Progress={finalSignalRMessage.Progress}%, OutputResult={finalSignalRMessage.OutputResult}");
     }
-
-    var finalSignalRMessage = await jobCompletedTcs.Task;
-    Console.WriteLine($"Da nhan trang thai cuoi tu SignalR: Status={finalSignalRMessage.Status}, Progress={finalSignalRMessage.Progress}%, OutputResult={finalSignalRMessage.OutputResult}");
+    else
+    {
+        Console.WriteLine(
+            "[Ghi chu Tuan 6] Khong nhan thong bao SignalR trong 2 giay (dung ky vong): " +
+            "Job da duoc day vao hang doi RabbitMQ ('video_jobs_queue') de Media.Worker xu ly nen. " +
+            "Hay kiem tra log cua Media.Worker; co che Pub/Sub day nguoc trang thai ve SignalR se duoc tich hop o Tuan 7.");
+    }
     Console.WriteLine();
 
-    // Buoc 5: Goi lai REST API GET /jobs/{jobId} de xac nhan trang thai cuoi cung va OutputResult
-    Console.WriteLine($"[Buoc 5] Goi GET /jobs/{createdJob.Id} de doi chieu trang thai cuoi cung");
+    // Buoc 5: Goi lai REST API GET /jobs/{jobId} de xem trang thai hien tai cua job trong Media.Api
+    Console.WriteLine($"[Buoc 5] Goi GET /jobs/{createdJob.Id} de kiem tra thong tin job");
     using var getJobResponse = await httpClient.GetAsync($"jobs/{createdJob.Id}");
     getJobResponse.EnsureSuccessStatusCode();
 
     var fetchedJob = await getJobResponse.Content.ReadFromJsonAsync<VideoJobDto>()
         ?? throw new InvalidOperationException("Failed to deserialize VideoJobDto from GET /jobs/{id}.");
 
-    Console.WriteLine($"REST GET /jobs/{createdJob.Id} -> Status={fetchedJob.Status}, OutputResult={fetchedJob.OutputResult ?? "<null>"}");
-
-    var statusMatched = string.Equals(fetchedJob.Status, finalSignalRMessage.Status, StringComparison.OrdinalIgnoreCase);
-    var outputMatched = string.Equals(fetchedJob.OutputResult, finalSignalRMessage.OutputResult, StringComparison.Ordinal);
-
-    if (!statusMatched || !outputMatched)
-    {
-        throw new InvalidOperationException(
-            $"Mismatch between SignalR and REST! SignalR=({finalSignalRMessage.Status}, {finalSignalRMessage.OutputResult}), REST=({fetchedJob.Status}, {fetchedJob.OutputResult})");
-    }
-
-    Console.WriteLine("Xac nhan thanh cong: Trang thai va OutputResult tu REST API khop hoan toan voi SignalR!");
+    Console.WriteLine(
+        $"REST GET /jobs/{createdJob.Id} -> Status={fetchedJob.Status}, " +
+        $"TaskType={fetchedJob.TaskType}, OutputResult={fetchedJob.OutputResult ?? "<null>"}");
     Console.WriteLine();
 
     // =========================================================================
     // Phan kiem thu loi gRPC qua REST API (Tuan 5)
     // =========================================================================
-    Console.WriteLine("=== Kiem thu gRPC Validation Error (Tuan 5: POST /videos voi file sai dinh dang) ===");
+    Console.WriteLine("=== Kiem thu gRPC Validation Error (POST /videos voi file sai dinh dang) ===");
     using (var invalidFileResponse = await httpClient.PostAsJsonAsync(
         "videos",
         new CreateVideoRequest(Title: "Video sai dinh dang", FileName: "demo.txt")))
@@ -204,12 +203,12 @@ try
     }
 
     Console.WriteLine();
-    Console.WriteLine("=== Hoan tat toan bo kich ban kiem thu Tuan 5! ===");
+    Console.WriteLine("=== Hoan tat toan bo kich ban kiem thu Tuan 6! ===");
 }
 catch (HttpRequestException ex)
 {
     Console.Error.WriteLine($"HTTP/SignalR connection error: {ex.Message}");
-    Console.Error.WriteLine("Make sure MediaAnalyzer.GrpcService and Media.Api are running before executing Media.Client.");
+    Console.Error.WriteLine("Make sure MediaAnalyzer.GrpcService, RabbitMQ, Media.Worker and Media.Api are running before executing Media.Client.");
     Environment.ExitCode = 1;
 }
 catch (Exception ex)
