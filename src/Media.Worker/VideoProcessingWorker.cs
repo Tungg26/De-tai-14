@@ -37,9 +37,17 @@ public sealed class VideoProcessingWorker : BackgroundService
                 await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
                 await channel.QueueDeclareAsync(
-                    queue: QueueNames.VideoJobs,
+                    queue: MessagingNames.VideoJobsQueue,
                     durable: true,
                     exclusive: false,
+                    autoDelete: false,
+                    arguments: null,
+                    cancellationToken: stoppingToken);
+
+                await channel.ExchangeDeclareAsync(
+                    exchange: MessagingNames.MediaEventsExchange,
+                    type: ExchangeType.Topic,
+                    durable: true,
                     autoDelete: false,
                     arguments: null,
                     cancellationToken: stoppingToken);
@@ -58,14 +66,15 @@ public sealed class VideoProcessingWorker : BackgroundService
                 };
 
                 await channel.BasicConsumeAsync(
-                    queue: QueueNames.VideoJobs,
+                    queue: MessagingNames.VideoJobsQueue,
                     autoAck: false,
                     consumer: consumer,
                     cancellationToken: stoppingToken);
 
                 _logger.LogInformation(
-                    "Media.Worker is listening on queue '{QueueName}' (prefetchCount=1).",
-                    QueueNames.VideoJobs);
+                    "Media.Worker is listening on queue '{QueueName}' (prefetchCount=1) and publishing events to exchange '{ExchangeName}'.",
+                    MessagingNames.VideoJobsQueue,
+                    MessagingNames.MediaEventsExchange);
 
                 await Task.Delay(Timeout.Infinite, stoppingToken);
             }
@@ -98,33 +107,83 @@ public sealed class VideoProcessingWorker : BackgroundService
         BasicDeliverEventArgs eventArgs,
         CancellationToken stoppingToken)
     {
+        VideoJobQueuedMessage? message;
+        (TimeSpan Delay, string ExpectedOutput) plan;
+
         try
         {
             var payload = Encoding.UTF8.GetString(eventArgs.Body.ToArray());
-            var message = JsonSerializer.Deserialize<VideoJobQueuedMessage>(payload);
+            message = JsonSerializer.Deserialize<VideoJobQueuedMessage>(payload);
 
             if (message is null)
             {
                 throw new InvalidOperationException("Deserialized VideoJobQueuedMessage was null.");
             }
 
+            plan = GetSimulationPlan(message);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Invalid job message DeliveryTag={DeliveryTag}. Sending NACK (requeue=false).",
+                eventArgs.DeliveryTag);
+
+            await SafeNackAsync(channel, eventArgs.DeliveryTag, requeue: false);
+            return;
+        }
+
+        try
+        {
             _logger.LogInformation(
                 "Start processing job {JobId} | TaskType: {TaskType} | FileName: {FileName}",
                 message.JobId,
                 message.TaskType,
                 message.FileName);
 
-            var (processingDelay, expectedOutput) = GetSimulationPlan(message);
+            await Task.Delay(plan.Delay, stoppingToken);
 
-            await Task.Delay(processingDelay, stoppingToken);
+            var completedEvent = new VideoJobCompletedEvent(
+                JobId: message.JobId,
+                VideoId: message.VideoId,
+                TaskType: message.TaskType,
+                Status: "completed",
+                Progress: 100,
+                OutputResult: plan.ExpectedOutput,
+                CompletedAt: DateTimeOffset.UtcNow);
 
             _logger.LogInformation(
-                "Completed job {JobId} ({TaskType}) in {DurationSeconds}s -> Expected Output: {OutputResult}",
-                message.JobId,
-                message.TaskType,
-                processingDelay.TotalSeconds,
-                expectedOutput);
+                "Completed job {JobId} ({TaskType}) in {DurationSeconds}s -> Output: {OutputResult}",
+                completedEvent.JobId,
+                completedEvent.TaskType,
+                plan.Delay.TotalSeconds,
+                completedEvent.OutputResult);
 
+            var eventBody = JsonSerializer.SerializeToUtf8Bytes(completedEvent);
+            var properties = new BasicProperties
+            {
+                Persistent = true,
+                ContentType = "application/json",
+                MessageId = completedEvent.JobId.ToString(),
+                Type = nameof(VideoJobCompletedEvent)
+            };
+
+            await channel.BasicPublishAsync(
+                exchange: MessagingNames.MediaEventsExchange,
+                routingKey: MessagingNames.VideoJobCompletedRoutingKey,
+                mandatory: false,
+                basicProperties: properties,
+                body: eventBody,
+                cancellationToken: stoppingToken);
+
+            _logger.LogInformation(
+                "Published {EventType} for job {JobId} to exchange '{ExchangeName}' with routing key '{RoutingKey}'.",
+                nameof(VideoJobCompletedEvent),
+                completedEvent.JobId,
+                MessagingNames.MediaEventsExchange,
+                MessagingNames.VideoJobCompletedRoutingKey);
+
+            // CHI ACK sau khi publish su kien thanh cong
             await channel.BasicAckAsync(
                 deliveryTag: eventArgs.DeliveryTag,
                 multiple: false,
@@ -132,24 +191,37 @@ public sealed class VideoProcessingWorker : BackgroundService
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            _logger.LogWarning("Job processing was canceled due to worker shutdown.");
+            _logger.LogWarning("Job {JobId} processing was canceled due to worker shutdown.", message.JobId);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Unexpected error while processing message DeliveryTag={DeliveryTag}. Sending NACK (requeue=false).", eventArgs.DeliveryTag);
+            _logger.LogError(
+                ex,
+                "Failed to process or publish completion event for job {JobId} (DeliveryTag={DeliveryTag}). Sending NACK (requeue=true).",
+                message.JobId,
+                eventArgs.DeliveryTag);
 
-            try
-            {
-                await channel.BasicNackAsync(
-                    deliveryTag: eventArgs.DeliveryTag,
-                    multiple: false,
-                    requeue: false,
-                    cancellationToken: CancellationToken.None);
-            }
-            catch (Exception nackEx)
-            {
-                _logger.LogError(nackEx, "Failed to send BasicNackAsync for DeliveryTag={DeliveryTag}.", eventArgs.DeliveryTag);
-            }
+            await SafeNackAsync(channel, eventArgs.DeliveryTag, requeue: true);
+        }
+    }
+
+    private async Task SafeNackAsync(IChannel channel, ulong deliveryTag, bool requeue)
+    {
+        try
+        {
+            await channel.BasicNackAsync(
+                deliveryTag: deliveryTag,
+                multiple: false,
+                requeue: requeue,
+                cancellationToken: CancellationToken.None);
+        }
+        catch (Exception nackEx)
+        {
+            _logger.LogError(
+                nackEx,
+                "Failed to send BasicNackAsync for DeliveryTag={DeliveryTag} (requeue={Requeue}).",
+                deliveryTag,
+                requeue);
         }
     }
 

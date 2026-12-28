@@ -1,8 +1,8 @@
-# AsyncVideoProcessing — Tuần 6 (Chương 6: Truyền thông bất đồng bộ qua RabbitMQ và Worker)
+# AsyncVideoProcessing — Tuần 7 (Chương 7: Kiến trúc hướng sự kiện và Pub/Sub)
 
-Dự án **.NET 10** kết hợp **RESTful Minimal API**, **SignalR**, **GraphQL**, **gRPC** và **hàng đợi RabbitMQ + Worker Service độc lập** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
+Dự án **.NET 10** kết hợp **RESTful Minimal API**, **GraphQL**, **gRPC**, **hàng đợi RabbitMQ**, **Pub/Sub Topic Exchange** và **SignalR Bridge (`Media.NotificationApi`)** cho đề tài **Hệ thống xử lý video bất đồng bộ (Asynchronous Video Processing System)**.
 
-> **Phạm vi Tuần 6:** Giữ nguyên 5 RESTful API, SignalR Hub (`/hubs/jobs`), GraphQL (`/graphql`) và gRPC (`MediaAnalyzer.GrpcService`); tách xử lý job nền sang `Media.Worker` qua RabbitMQ (`video_jobs_queue`). Chưa cài Pub/Sub bắn ngược từ Worker về API (Tuần 7) và chưa cài Database / File Storage thật (Tuần 8).
+> **Phạm vi Tuần 7:** Giữ nguyên 5 RESTful API, GraphQL (`/graphql`), gRPC (`MediaAnalyzer.GrpcService`) và queue công việc `video_jobs_queue` từ Tuần 6; bổ sung mô hình Pub/Sub (Topic Exchange `media.events` + queue riêng `media.notifications.job-completed` + cầu nối SignalR trong `Media.NotificationApi`). Chưa cài Database hay File Storage thật (Tuần 8).
 
 ## Cấu trúc thư mục
 
@@ -11,28 +11,50 @@ De-tai-14/
 ├── AsyncVideoProcessing.slnx
 ├── README.md
 └── src/
-    ├── Media.Api/
-    │   ├── Messaging/
-    │   │   ├── IRabbitMqPublisher.cs
-    │   │   └── RabbitMqPublisher.cs
-    │   └── ...
-    ├── Media.Client/
-    ├── Media.Messaging/
-    │   ├── Media.Messaging.csproj
-    │   ├── QueueNames.cs
-    │   └── VideoJobQueuedMessage.cs
-    ├── Media.Worker/
-    │   ├── appsettings.json
-    │   ├── Media.Worker.csproj
-    │   ├── Program.cs
-    │   └── VideoProcessingWorker.cs
-    └── MediaAnalyzer.GrpcService/
+    ├── Media.Api/                   # REST + GraphQL + gRPC client + RabbitMQ producer (port 5000)
+    ├── Media.Client/                # Console test client E2E (REST + SignalR + GraphQL + gRPC)
+    ├── Media.Messaging/             # Contracts & hằng số MessagingNames, QueueNames
+    ├── Media.NotificationApi/       # Pub/Sub subscriber + NotificationStore + SignalR Hub (port 5300)
+    ├── Media.Worker/                # Background worker xử lý job & publish VideoJobCompletedEvent
+    └── MediaAnalyzer.GrpcService/   # gRPC metadata/validation service (port 5001, HTTP/2)
 ```
 
-## Luồng xử lý Tuần 6
+## Luồng hướng sự kiện (Pub/Sub) Tuần 7
 
-1. `Media.Api` (`POST /videos/{id:guid}/jobs`) tạo job `Status = "queued"`, đẩy `VideoJobQueuedMessage` dạng JSON (`Persistent = true`) vào queue `video_jobs_queue` (`durable: true`) rồi trả ngay `201 Created` (nếu RabbitMQ không khả dụng → `503 ServiceUnavailable` kèm `ApiError("QUEUE_UNAVAILABLE", ...)`).
-2. `Media.Worker` (`VideoProcessingWorker`) kết nối RabbitMQ với `BasicQosAsync(0, 1, false)`, nhận từng job, mô phỏng thời gian xử lý (`thumbnail`: 2s, `metadata`: 1s, `transcode`: 3s), ghi log kết quả và gọi `BasicAckAsync` (hoặc `BasicNackAsync(requeue: false)` khi gặp lỗi).
+```text
+Media.Client
+  ├── (SignalR) WatchJob(jobId) ──────────────────► Media.NotificationApi (:5300)
+  ├── (REST) POST /videos ──────► Media.Api (:5000) ──(gRPC)──► MediaAnalyzer.GrpcService (:5001)
+  └── (REST) POST /videos/{id}/jobs ──► Media.Api
+                                           │
+                                           ▼ (queue: video_jobs_queue)
+                                     Media.Worker
+                                           │
+                                           ▼ (topic exchange: media.events, key: video.job.completed)
+                                  [queue: media.notifications.job-completed]
+                                           │
+                                           ▼
+                                  Media.NotificationApi
+                                    ├── Khử trùng lặp theo JobId & lưu NotificationStore
+                                    └── Đẩy SignalR "JobCompleted" tới group job:{jobId}
+```
+
+## Hằng số Messaging (`Media.Messaging.MessagingNames`)
+
+| Hằng số | Giá trị |
+| :--- | :--- |
+| `VideoJobsQueue` | `video_jobs_queue` |
+| `MediaEventsExchange` | `media.events` (Topic, `durable: true`) |
+| `VideoJobCompletedRoutingKey` | `video.job.completed` |
+| `NotificationQueue` | `media.notifications.job-completed` (`durable: true`) |
+
+## Endpoints của `Media.NotificationApi`
+
+| Giao thức | Route / Method | Mô tả |
+| :--- | :--- | :--- |
+| HTTP | `GET /` | Kiểm tra trạng thái dịch vụ (`200 OK`) |
+| HTTP | `GET /api/jobs/{jobId:guid}/notifications` | Lấy thông báo hoàn thành của job từ `NotificationStore` (`200 OK` / `404 NotFound`) |
+| SignalR | `/hubs/jobs` (`WatchJob(jobId)`) | Đăng ký vào nhóm `job:{jobId}` để nhận sự kiện `JobCompleted` |
 
 ## Hướng dẫn build và chạy kiểm thử
 
@@ -48,18 +70,21 @@ docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management
 dotnet build AsyncVideoProcessing.slnx
 ```
 
-### 3. Chạy các dịch vụ (4 terminal)
+### 3. Chạy 5 tiến trình (5 terminal)
 
 ```powershell
 # Terminal 1: gRPC Server (http://localhost:5001)
 dotnet run --project src/MediaAnalyzer.GrpcService
 
-# Terminal 2: Worker tiêu thụ RabbitMQ
+# Terminal 2: Notification API + SignalR Bridge (http://localhost:5300)
+dotnet run --project src/Media.NotificationApi
+
+# Terminal 3: Worker xử lý job & publish sự kiện
 dotnet run --project src/Media.Worker
 
-# Terminal 3: Media.Api (http://localhost:5000)
+# Terminal 4: Media.Api (http://localhost:5000)
 dotnet run --project src/Media.Api
 
-# Terminal 4: Media.Client
+# Terminal 5: Media.Client (mặc định args[0]=http://localhost:5000 args[1]=http://localhost:5300)
 dotnet run --project src/Media.Client
 ```
